@@ -31,8 +31,6 @@ Ostatni krok nakłada łatkę na osiem plików i tworzy ich lokalną kopię. Te 
 
 Zmiany obejmują UVC, xHCI, USB Core i wspólny nagłówek USB. Sama wymiana modułu UVC w standardowym kernelu nie wystarczy. Kbuild musi przebudować wymagane zależności; jeżeli brakuje zgodnych artefaktów, może być konieczna pełna kompilacja. Zachowaj konfigurację kernela oraz możliwość odzyskania systemu. Szczegóły opcji uruchomieniowych i eksperymentalnych narzędzi Artix w [instrukcji](docs/INSTALLATION.pl.md).
 
-Nie dostarczamy poprawek sieciówki ani binariów. Zastąpienie kernela może jednak wpłynąć na moduły zewnętrzne, dlatego eksperymentalny mechanizm wdrażania Artix odmawia pracy w takich konfiguracjach, w tym z Broadcom wl. Nie deklarujemy kompatybilności z innymi dystrybucjami ani wersjami kernela.
-
 ## Licencje
 
 Kod Linux zachowuje licencje poszczególnych plików zgodne z GPL v2. Nasze samodzielne skrypty, szablony konfiguracji i dokumentacja: GNU GPL-3.0-only. Szczegóły: [LICENSES](LICENSES/README.md), [pochodzenie kodu](docs/PROVENANCE.md).
