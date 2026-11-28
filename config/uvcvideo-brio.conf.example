@@ -1,0 +1,3 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# ONLY for a patched kernel; do not install globally when using an unpatched fallback.
+options uvcvideo brio_dma_proof=1 brio_drain=1 brio_no_sentinel=0 brio_reason_trace=0 brio_urb4=1

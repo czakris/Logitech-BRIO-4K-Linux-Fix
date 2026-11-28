@@ -1,0 +1,20 @@
+# Local builds, backups, logs and keys must not enter this source repository.
+__pycache__/
+*.py[cod]
+*.ko
+*.ko.*
+*.o
+*.pkg.tar*
+*.log
+*REPORT*.txt
+*PRIVATE*
+*BACKUP*
+*RECOVERY*
+.config
+*.pem
+*.key
+*.p12
+*.pfx
+*.tar.xz
+*.tar.zst
+*.zip

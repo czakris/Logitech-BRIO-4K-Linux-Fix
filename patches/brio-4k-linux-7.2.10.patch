@@ -1,0 +1,1393 @@
+--- a/drivers/media/usb/uvc/uvc_video.c
++++ b/drivers/media/usb/uvc/uvc_video.c
+@@ -6,6 +6,8 @@
+  *          Laurent Pinchart (laurent.pinchart@ideasonboard.com)
+  */
+ 
++#include <linux/delay.h>
++#include <linux/pci.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/highmem.h>
+ #include <linux/kernel.h>
+@@ -1180,6 +1182,11 @@
+  * to be called with a NULL buf parameter. uvc_video_decode_data and
+  * uvc_video_decode_end will never be called with a NULL buffer.
+  */
++/* FIX79: rare-event diagnostics, no changes to error decisions. */
++static void uvc_brio_reason(struct uvc_streaming *stream,
++			   const struct uvc_buffer *buf, const char *why,
++			   int status, unsigned int detail);
++
+ static int uvc_video_decode_start(struct uvc_streaming *stream,
+ 				  struct uvc_buffer *buf,
+ 				  struct uvc_buffer *meta_buf,
+@@ -1195,6 +1202,8 @@
+ 	 * - bHeaderLength value can't be larger than the packet size.
+ 	 */
+ 	if (len < 2 || data[0] < 2 || data[0] > len) {
++		if (len > 0)
++			uvc_brio_reason(stream, buf, "INVALID_HEADER", len, data[0]);
+ 		stream->stats.frame.nb_invalid++;
+ 		return -EINVAL;
+ 	}
+@@ -1243,6 +1252,8 @@
+ 		if (len >= header_len + 2 &&
+ 		    packet[0] == 0xff && packet[1] == JPEG_MARKER_SOI) {
+ 			buf->state = UVC_BUF_STATE_READY;
++			if (!buf->error)
++				uvc_brio_reason(stream, buf, "SOI_WITHOUT_EOF", len, data[1]);
+ 			buf->error = 1;
+ 			stream->last_fid ^= UVC_STREAM_FID;
+ 			return -EAGAIN;
+@@ -1254,7 +1265,12 @@
+ 	 * that discontinuous sequence numbers always indicate lost frames.
+ 	 */
+ 	if (stream->last_fid != fid) {
++		if (stream->sequence != ~0U && buf &&
++		    buf->state == UVC_BUF_STATE_ACTIVE && !buf->bytesused)
++			uvc_brio_reason(stream, buf, "EMPTY_PREV_FID", len, data[1]);
+ 		stream->sequence++;
++		if (!buf)
++			uvc_brio_reason(stream, NULL, "NO_BUFFER_FID", len, data[1]);
+ 		if (stream->sequence)
+ 			uvc_video_stats_update(stream);
+ 
+@@ -1288,6 +1304,8 @@
+ 	if (data[1] & UVC_STREAM_ERR) {
+ 		uvc_dbg(stream->dev, FRAME,
+ 			"Marking buffer as bad (error bit set)\n");
++		if (!buf->error)
++			uvc_brio_reason(stream, buf, "UVC_ERR", len, data[1]);
+ 		buf->error = 1;
+ 	}
+ 
+@@ -1330,6 +1348,222 @@
+ 		return DMA_TO_DEVICE;
+ }
+ 
++/* FIX61: diagnostic only. Keep the existing allocator and TD geometry. */
++/* FIX78: keep DMA mapping and strict ED checks, omit sentinel work only. */
++static bool brio_no_sentinel;
++module_param(brio_no_sentinel, bool, 0444);
++MODULE_PARM_DESC(brio_no_sentinel, "BRIO DMA mapping without sentinel work (default off)");
++
++static bool brio_dma_proof;
++module_param(brio_dma_proof, bool, 0444);
++MODULE_PARM_DESC(brio_dma_proof, "BRIO 4K isoc DMA sentinel probe (default off)");
++
++#define BRIO_PROOF_BYTES 15360U
++#define BRIO_PROOF_WORDS (BRIO_PROOF_BYTES / sizeof(u32))
++#define BRIO_PROOF_BLOCK_WORDS (1024U / sizeof(u32))
++
++/* Match the PCI device, not its machine-specific bus address. */
++static bool uvc_brio_controller(struct device *controller)
++{
++#ifdef CONFIG_PCI
++	if (controller && dev_is_pci(controller)) {
++		struct pci_dev *pdev = to_pci_dev(controller);
++
++		return pdev->vendor == PCI_VENDOR_ID_ASMEDIA &&
++		       pdev->device == 0x1142;
++	}
++#endif
++	return false;
++}
++
++static bool uvc_brio_target_scope(struct uvc_streaming *stream,
++				struct usb_host_endpoint *ep)
++{
++	struct usb_device *udev = stream->dev->udev;
++
++	return stream->type == V4L2_BUF_TYPE_VIDEO_CAPTURE &&
++	       udev->speed >= USB_SPEED_SUPER &&
++	       le16_to_cpu(udev->descriptor.idVendor) == 0x046d &&
++	       le16_to_cpu(udev->descriptor.idProduct) == 0x085e &&
++	       uvc_brio_controller(udev->bus->controller) &&
++	       ep->desc.bEndpointAddress == 0x81 &&
++	       usb_endpoint_xfer_isoc(&ep->desc);
++}
++
++static bool uvc_brio_proof_scope(struct uvc_streaming *stream,
++				struct usb_host_endpoint *ep, u32 psize)
++{
++	return brio_dma_proof && uvc_brio_target_scope(stream, ep) &&
++	       psize == BRIO_PROOF_BYTES;
++}
++
++/* FIX74: opt-in 4 service intervals per URB, same endpoint and TD. */
++static bool brio_urb4;
++module_param(brio_urb4, bool, 0444);
++MODULE_PARM_DESC(brio_urb4, "BRIO 4K30 alt10 4 isoc intervals per URB (default off)");
++
++static bool uvc_brio_urb4_scope(struct uvc_streaming *stream,
++				struct usb_host_endpoint *ep, u32 psize)
++{
++	return brio_urb4 && uvc_brio_proof_scope(stream, ep, psize) &&
++	       stream->intfnum == 1 &&
++	       stream->intf->cur_altsetting->desc.bAlternateSetting == 10 &&
++	       stream->cur_format && stream->cur_format->fcc == V4L2_PIX_FMT_MJPEG &&
++	       stream->cur_frame && stream->cur_frame->wWidth == 3840 &&
++	       stream->cur_frame->wHeight == 2160 &&
++	       stream->ctrl.dwFrameInterval >= 333333 &&
++	       stream->ctrl.dwFrameInterval <= 333334 &&
++	       usb_endpoint_maxp(&ep->desc) == 1024 && ep->desc.bInterval == 1 &&
++	       ep->ss_ep_comp.bMaxBurst == 4 &&
++	       (ep->ss_ep_comp.bmAttributes & 3) == 2 &&
++	       le16_to_cpu(ep->ss_ep_comp.wBytesPerInterval) == BRIO_PROOF_BYTES;
++}
++
++static bool brio_reason_trace;
++module_param(brio_reason_trace, bool, 0444);
++MODULE_PARM_DESC(brio_reason_trace, "BRIO bounded rare UVC reason diagnostics (default off)");
++
++/* The budget is per module load; FIX79 performs one capture per load.
++ * Exhaustion is explicit. No printing or counting on the ordinary payload path.
++ */
++static atomic_t brio_reason_budget = ATOMIC_INIT(256);
++
++static void uvc_brio_reason(struct uvc_streaming *stream,
++			   const struct uvc_buffer *buf, const char *why,
++			   int status, unsigned int detail)
++{
++	struct uvc_urb *u = &stream->uvc_urb[0];
++	int left;
++
++	if (!brio_reason_trace || !brio_urb4 || !u->brio_dma_proof ||
++	    !u->urb || !u->urb->ep || u->urb->number_of_packets != 4 ||
++	    !uvc_brio_urb4_scope(stream, u->urb->ep, BRIO_PROOF_BYTES))
++		return;
++	left = atomic_dec_if_positive(&brio_reason_budget);
++	if (left < 0)
++		return;
++	dev_info(&stream->intf->dev,
++		 "BRIO FIX79 REASON kind=%s seq=%u bufseq=%u hasbuf=%u state=%d bytes=%u status=%d detail=%u left=%d\n",
++		 why, stream->sequence, buf ? buf->buf.sequence : 0U,
++		 buf ? 1U : 0U, buf ? (int)buf->state : -1,
++		 buf ? buf->bytesused : 0U, status, detail, left);
++	if (!left)
++		dev_warn(&stream->intf->dev, "BRIO FIX79 REASON_BUDGET_EXHAUSTED\n");
++}
++
++static u32 uvc_brio_word(u32 seed, u32 index)
++{
++	return seed ^ (index * 0x9e3779b9U);
++}
++
++/* Called only while UVC owns the buffer, before the core syncs for device. */
++static int uvc_brio_submit(struct uvc_urb *uvc_urb, gfp_t flags)
++{
++	struct urb *urb = uvc_urb->urb;
++	u32 *data = urb->transfer_buffer;
++	u32 i;
++
++	if (uvc_urb->brio_dma_proof) {
++		if (!(urb->transfer_flags & URB_DMA_BIDIR_PREMAPPED) ||
++		    !urb->sgt || !data || !IS_ALIGNED((unsigned long)data, sizeof(u32)) ||
++		    !IS_ALIGNED(urb->transfer_buffer_length, sizeof(u32)))
++			return -EINVAL;
++		if (brio_no_sentinel)
++			return usb_submit_urb(urb, flags);
++		uvc_urb->brio_generation++;
++		uvc_urb->brio_seed = 0x4252494fU ^
++			(uvc_urb->brio_generation * 0x85ebca6bU) ^
++			(uvc_urb_index(uvc_urb) * 0xc2b2ae35U);
++		for (i = 0; i < urb->transfer_buffer_length / sizeof(u32); i++)
++			data[i] = uvc_brio_word(uvc_urb->brio_seed, i);
++	}
++	return usb_submit_urb(urb, flags);
++}
++
++/* CPU owns the entire URB here, after the USB core's DMA synchronization.
++ * Report only sentinel statistics; do not print or repair camera payload.
++ */
++static void uvc_brio_dump(struct uvc_urb *uvc_urb, unsigned int idx,
++			  const char *kind)
++{
++	struct urb *urb = uvc_urb->urb;
++	struct usb_iso_packet_descriptor *f = &urb->iso_frame_desc[idx];
++	const u32 *data;
++	u32 i, base, matches = 0, run = 0, longest = 0, longest_at = 0;
++	u32 block_matches = 0, blocks = 0, tail_matches = 0;
++	u32 tail_from;
++	dma_addr_t dma;
++
++	if (f->length != BRIO_PROOF_BYTES ||
++	    urb->transfer_buffer_length < BRIO_PROOF_BYTES ||
++	    f->offset > urb->transfer_buffer_length - BRIO_PROOF_BYTES ||
++	    !IS_ALIGNED(f->offset, sizeof(u32)) || f->actual_length > f->length) {
++		dev_warn(&urb->dev->dev, "BRIO DMA PROOF invalid geometry idx=%u\n", idx);
++		return;
++	}
++	base = f->offset / sizeof(u32);
++	data = (const u32 *)urb->transfer_buffer + base;
++	dma = urb->transfer_dma + f->offset;
++	tail_from = DIV_ROUND_UP(f->actual_length, sizeof(u32));
++	for (i = 0; i < BRIO_PROOF_WORDS; i++) {
++		if (data[i] == uvc_brio_word(uvc_urb->brio_seed, base + i)) {
++			matches++;
++			block_matches++;
++			if (i >= tail_from)
++				tail_matches++;
++			if (++run > longest) {
++				longest = run;
++				longest_at = i + 1 - run;
++			}
++		} else {
++			run = 0;
++		}
++		if ((i + 1) % BRIO_PROOF_BLOCK_WORDS == 0) {
++			if (block_matches == BRIO_PROOF_BLOCK_WORDS)
++				blocks |= BIT(i / BRIO_PROOF_BLOCK_WORDS);
++			block_matches = 0;
++		}
++	}
++	dev_info(&urb->dev->dev,
++		 "BRIO DMA PROOF %s dma=%pad idx=%u gen=%u status=%d actual=%u matched_words=%u block_mask=%04x longest_bytes=%u longest_offset=%u tail_words=%u tail_expected=%u\n",
++		 kind, &dma, idx, uvc_urb->brio_generation, f->status,
++		 f->actual_length, matches, blocks, longest * 4, longest_at * 4,
++		 tail_matches, (u32)BRIO_PROOF_WORDS - tail_from);
++}
++
++static void uvc_brio_complete(struct uvc_urb *uvc_urb)
++{
++	struct urb *urb = uvc_urb->urb;
++	int i, full = -1, short_pkt = -1;
++	bool error_reported = false;
++
++	if (!uvc_urb->brio_dma_proof || brio_no_sentinel)
++		return;
++	for (i = 0; i < urb->number_of_packets; i++) {
++		struct usb_iso_packet_descriptor *f = &urb->iso_frame_desc[i];
++
++		if (f->length != BRIO_PROOF_BYTES)
++			continue;
++		if (f->status == -EPROTO && uvc_urb->brio_errors < 4) {
++			uvc_brio_dump(uvc_urb, i, "EPROTO");
++			uvc_urb->brio_errors++;
++			error_reported = true;
++		} else if (!f->status && f->actual_length == f->length && full < 0) {
++			full = i;
++		} else if (!f->status && (f->actual_length == 0 || f->actual_length == 12) && short_pkt < 0) {
++			short_pkt = i;
++		}
++	}
++	if (full >= 0 && (!uvc_urb->brio_full_seen || error_reported)) {
++		uvc_brio_dump(uvc_urb, full, "FULL_CONTROL");
++		uvc_urb->brio_full_seen = true;
++	}
++	if (short_pkt >= 0 && (!uvc_urb->brio_short_seen || error_reported)) {
++		uvc_brio_dump(uvc_urb, short_pkt, "SHORT_CONTROL");
++		uvc_urb->brio_short_seen = true;
++	}
++}
++
+ /*
+  * uvc_video_decode_data_work: Asynchronous memcpy processing
+  *
+@@ -1351,7 +1585,7 @@
+ 		uvc_queue_buffer_release(op->buf);
+ 	}
+ 
+-	ret = usb_submit_urb(uvc_urb->urb, GFP_KERNEL);
++	ret = uvc_brio_submit(uvc_urb, GFP_KERNEL);
+ 	if (ret < 0)
+ 		dev_err(&uvc_urb->stream->intf->dev,
+ 			"Failed to resubmit video URB (%d).\n", ret);
+@@ -1383,6 +1617,8 @@
+ 	if (len > maxlen) {
+ 		uvc_dbg(uvc_urb->stream->dev, FRAME,
+ 			"Frame complete (overflow)\n");
++		if (!buf->error)
++			uvc_brio_reason(uvc_urb->stream, buf, "OVERFLOW", len, maxlen);
+ 		buf->error = 1;
+ 		buf->state = UVC_BUF_STATE_READY;
+ 	}
+@@ -1548,6 +1784,8 @@
+ 		struct uvc_buffer **video_buf, struct uvc_buffer **meta_buf)
+ {
+ 	uvc_video_validate_buffer(stream, *video_buf);
++	if ((*video_buf)->error)
++		uvc_brio_reason(stream, *video_buf, "FRAME_ERROR", 0, 0);
+ 
+ 	if (*meta_buf) {
+ 		struct vb2_v4l2_buffer *vb2_meta = &(*meta_buf)->buf;
+@@ -1580,6 +1818,10 @@
+ 				"USB isochronous frame lost (%d)\n",
+ 				urb->iso_frame_desc[i].status);
+ 			/* Mark the buffer as faulty. */
++			if (!buf || !buf->error)
++				uvc_brio_reason(stream, buf, "ISO_STATUS",
++					urb->iso_frame_desc[i].status,
++					urb->iso_frame_desc[i].actual_length);
+ 			if (buf != NULL)
+ 				buf->error = 1;
+ 			continue;
+@@ -1764,6 +2006,7 @@
+ 		return;
+ 	}
+ 
++	uvc_brio_complete(uvc_urb);
+ 	buf = uvc_queue_get_current_buffer(queue);
+ 
+ 	if (vb2_qmeta)
+@@ -1780,7 +2023,7 @@
+ 
+ 	/* If no async work is needed, resubmit the URB immediately. */
+ 	if (!uvc_urb->async_operations) {
+-		ret = usb_submit_urb(uvc_urb->urb, GFP_ATOMIC);
++		ret = uvc_brio_submit(uvc_urb, GFP_ATOMIC);
+ 		if (ret < 0)
+ 			dev_err(&stream->intf->dev,
+ 				"Failed to resubmit video URB (%d).\n", ret);
+@@ -1804,7 +2047,9 @@
+ 			continue;
+ 
+ 		usb_free_noncoherent(udev, size, uvc_urb->buffer,
++				     uvc_urb->brio_dma_proof ? DMA_BIDIRECTIONAL :
+ 				     uvc_stream_dir(stream), uvc_urb->sgt);
++		uvc_urb->brio_dma_proof = false;
+ 		uvc_urb->buffer = NULL;
+ 		uvc_urb->sgt = NULL;
+ 	}
+@@ -1814,13 +2059,15 @@
+ 
+ static bool uvc_alloc_urb_buffer(struct uvc_streaming *stream,
+ 				 struct uvc_urb *uvc_urb, unsigned int size,
+-				 gfp_t gfp_flags)
++				 gfp_t gfp_flags, bool dma_proof)
+ {
+ 	struct usb_device *udev = stream->dev->udev;
+ 
++	uvc_urb->brio_dma_proof = dma_proof;
++	uvc_urb->brio_generation = 0;
+ 	uvc_urb->buffer = usb_alloc_noncoherent(udev, size, gfp_flags,
+ 						&uvc_urb->dma,
+-						uvc_stream_dir(stream),
++						dma_proof ? DMA_BIDIRECTIONAL : uvc_stream_dir(stream),
+ 						&uvc_urb->sgt);
+ 	return !!uvc_urb->buffer;
+ }
+@@ -1837,14 +2084,17 @@
+  * Return the number of allocated packets on success or 0 when out of memory.
+  */
+ static int uvc_alloc_urb_buffers(struct uvc_streaming *stream,
+-	unsigned int size, unsigned int psize, gfp_t gfp_flags)
++	unsigned int size, unsigned int psize, gfp_t gfp_flags, bool dma_proof)
+ {
+ 	unsigned int npackets;
+ 	unsigned int i;
+ 
+ 	/* Buffers are already allocated, bail out. */
+-	if (stream->urb_size)
++	if (stream->urb_size) {
++		if (stream->uvc_urb[0].brio_dma_proof != dma_proof)
++			return 0;
+ 		return stream->urb_size / psize;
++	}
+ 
+ 	/*
+ 	 * Compute the number of packets. Bulk endpoints might transfer UVC
+@@ -1862,7 +2112,7 @@
+ 			struct uvc_urb *uvc_urb = &stream->uvc_urb[i];
+ 
+ 			if (!uvc_alloc_urb_buffer(stream, uvc_urb, urb_size,
+-						  gfp_flags)) {
++						  gfp_flags, dma_proof)) {
+ 				uvc_free_urb_buffers(stream, urb_size);
+ 				break;
+ 			}
+@@ -1888,11 +2138,65 @@
+ /*
+  * Uninitialize isochronous/bulk URBs and free transfer buffers.
+  */
++/* FIX81: drain the scoped BRIO isoc capture, including native modes. Never release
++ * transfer memory early or treat a missing command completion as success.
++ */
++static bool brio_drain;
++module_param(brio_drain, bool, 0444);
++MODULE_PARM_DESC(brio_drain, "BRIO isoc natural completion before normal stop (default off)");
++
++static void uvc_brio_drain(struct uvc_streaming *stream)
++{
++	struct uvc_urb *uvc_urb;
++	unsigned int i, active, total = 0;
++
++	if (!brio_drain || stream->frozen ||
++	    stream->dev->udev->state != USB_STATE_CONFIGURED)
++		return;
++
++	/* Check the entire set before changing any reject counter. */
++	for_each_uvc_urb(uvc_urb, stream) {
++		struct urb *urb = uvc_urb->urb;
++
++		if (!urb || !urb->ep || !usb_pipeisoc(urb->pipe) ||
++		    urb->number_of_packets < 1 ||
++		    !uvc_brio_target_scope(stream, urb->ep))
++			return;
++		total++;
++	}
++	if (!total)
++		return;
++
++	/* usb_block_urb prevents submission without unlinking active URBs. */
++	for_each_uvc_urb(uvc_urb, stream)
++		usb_block_urb(uvc_urb->urb);
++
++	smp_mb();
++	/* Bounded observation, not a replacement for usb_poison_urb. */
++	for (i = 0; i <= 100; i++) {
++		active = 0;
++		for_each_uvc_urb(uvc_urb, stream)
++			if (atomic_read(&uvc_urb->urb->use_count))
++				active++;
++		if (!active || i == 100 ||
++		    stream->dev->udev->state != USB_STATE_CONFIGURED)
++			break;
++		usleep_range(1000, 2000);
++	}
++	dev_info(&stream->intf->dev,
++		 "BRIO FIX74 DRAIN total=%u pending=%u polls=%u result=%s\n",
++		 total, active, i, active ? "FALLBACK" : "IDLE_OBSERVED");
++	/* The normal poison, flush and free sequence below is mandatory.
++	 * The extra reject reference needs no unblocking: these URBs are freed.
++	 */
++}
++
+ static void uvc_video_stop_transfer(struct uvc_streaming *stream,
+ 				    int free_buffers)
+ {
+ 	struct uvc_urb *uvc_urb;
+ 
++	uvc_brio_drain(stream);
+ 	uvc_video_stats_stop(stream);
+ 
+ 	/*
+@@ -1926,13 +2230,31 @@
+ 	unsigned int npackets, i;
+ 	u32 psize;
+ 	u32 size;
++	bool cap4;
+ 
+ 	psize = usb_endpoint_max_periodic_payload(stream->dev->udev, ep);
+ 	size = stream->ctrl.dwMaxVideoFrameSize;
+-
+-	npackets = uvc_alloc_urb_buffers(stream, size, psize, gfp_flags);
++	cap4 = uvc_brio_urb4_scope(stream, ep, psize);
++	if (cap4)
++		size = min_t(u32, size, 4U * psize);
++
++	npackets = uvc_alloc_urb_buffers(stream, size, psize, gfp_flags,
++					 uvc_brio_proof_scope(stream, ep, psize));
+ 	if (npackets == 0)
+ 		return -ENOMEM;
++
++	if (cap4) {
++		if (npackets != 4) {
++			uvc_free_urb_buffers(stream, stream->urb_size);
++			return -EINVAL;
++		}
++		dev_info(&stream->intf->dev,
++			 "BRIO FIX74 URB4 active alt=10 td=%u packets=%u\n",
++			 psize, npackets);
++		if (brio_reason_trace)
++			dev_info(&stream->intf->dev, "BRIO FIX79 REASON_TRACE_ACTIVE budget=%d\n",
++				 atomic_read(&brio_reason_budget));
++	}
+ 
+ 	size = npackets * psize;
+ 
+@@ -1948,6 +2270,15 @@
+ 		urb->pipe = usb_rcvisocpipe(stream->dev->udev,
+ 				ep->desc.bEndpointAddress);
+ 		urb->transfer_flags = URB_ISO_ASAP | URB_NO_TRANSFER_DMA_MAP;
++		if (uvc_urb->brio_dma_proof) {
++			urb->transfer_flags |= URB_DMA_BIDIR_PREMAPPED;
++			uvc_urb->brio_full_seen = false;
++			uvc_urb->brio_short_seen = false;
++			uvc_urb->brio_errors = 0;
++			dev_info(&urb->dev->dev, "BRIO DMA %s dma=%pad packets=%u size=%u\n",
++				 brio_no_sentinel ? "MAP_ONLY" : "PROOF armed",
++				 &uvc_urb->dma, npackets, size);
++		}
+ 		urb->transfer_dma = uvc_urb->dma;
+ 		urb->interval = ep->desc.bInterval;
+ 		urb->transfer_buffer = uvc_urb->buffer;
+@@ -1984,7 +2315,7 @@
+ 	size = stream->ctrl.dwMaxPayloadTransferSize;
+ 	stream->bulk.max_payload_size = size;
+ 
+-	npackets = uvc_alloc_urb_buffers(stream, size, psize, gfp_flags);
++	npackets = uvc_alloc_urb_buffers(stream, size, psize, gfp_flags, false);
+ 	if (npackets == 0)
+ 		return -ENOMEM;
+ 
+@@ -2123,7 +2454,7 @@
+ 
+ 	/* Submit the URBs. */
+ 	for_each_uvc_urb(uvc_urb, stream) {
+-		ret = usb_submit_urb(uvc_urb->urb, gfp_flags);
++		ret = uvc_brio_submit(uvc_urb, gfp_flags);
+ 		if (ret < 0) {
+ 			dev_err(&stream->intf->dev,
+ 				"Failed to submit URB %u (%d).\n",
+--- a/drivers/media/usb/uvc/uvcvideo.h
++++ b/drivers/media/usb/uvc/uvcvideo.h
+@@ -447,6 +447,14 @@
+ 	dma_addr_t dma;
+ 	struct sg_table *sgt;
+ 
++	/* FIX61: private per-buffer diagnostic state, never shared across URBs. */
++	bool brio_dma_proof;
++	bool brio_full_seen;
++	bool brio_short_seen;
++	u32 brio_generation;
++	u32 brio_seed;
++	unsigned int brio_errors;
++
+ 	unsigned int async_operations;
+ 	struct uvc_copy_op copy_operations[UVC_MAX_PACKETS];
+ 	struct work_struct work;
+--- a/drivers/usb/core/hcd.c
++++ b/drivers/usb/core/hcd.c
+@@ -1362,8 +1362,10 @@
+ 				urb->transfer_buffer_length,
+ 				dir);
+ 	} else if ((urb->transfer_flags & URB_NO_TRANSFER_DMA_MAP) && urb->sgt) {
++		if (urb->transfer_flags & URB_DMA_BIDIR_PREMAPPED)
++			dir = DMA_BIDIRECTIONAL;
+ 		dma_sync_sgtable_for_cpu(hcd->self.sysdev, urb->sgt, dir);
+-		if (dir == DMA_FROM_DEVICE)
++		if (dir != DMA_TO_DEVICE)
+ 			invalidate_kernel_vmap_range(urb->transfer_buffer,
+ 						     urb->transfer_buffer_length);
+ 	}
+@@ -1431,7 +1433,9 @@
+ 		if (!urb->sgt)
+ 			return 0;
+ 
+-		if (dir == DMA_TO_DEVICE)
++		if (urb->transfer_flags & URB_DMA_BIDIR_PREMAPPED)
++			dir = DMA_BIDIRECTIONAL;
++		if (dir != DMA_FROM_DEVICE)
+ 			flush_kernel_vmap_range(urb->transfer_buffer,
+ 						urb->transfer_buffer_length);
+ 		dma_sync_sgtable_for_device(hcd->self.sysdev, urb->sgt, dir);
+--- a/drivers/usb/core/urb.c
++++ b/drivers/usb/core/urb.c
+@@ -421,6 +421,12 @@
+ 		is_out = usb_endpoint_dir_out(&ep->desc);
+ 	}
+ 
++	/* Explicitly opt in only for premapped, bidirectional isoc IN buffers. */
++	if ((urb->transfer_flags & URB_DMA_BIDIR_PREMAPPED) &&
++	    (is_out || xfertype != USB_ENDPOINT_XFER_ISOC || !urb->sgt ||
++	     !(urb->transfer_flags & URB_NO_TRANSFER_DMA_MAP)))
++		return -EINVAL;
++
+ 	/* Clear the internal flags and cache the direction for later use */
+ 	urb->transfer_flags &= ~(URB_DIR_MASK | URB_DMA_MAP_SINGLE |
+ 			URB_DMA_MAP_PAGE | URB_DMA_MAP_SG | URB_MAP_LOCAL |
+@@ -522,7 +528,7 @@
+ 			allowed |= URB_SHORT_NOT_OK;
+ 		break;
+ 	case USB_ENDPOINT_XFER_ISOC:
+-		allowed |= URB_ISO_ASAP;
++		allowed |= URB_ISO_ASAP | URB_DMA_BIDIR_PREMAPPED;
+ 		break;
+ 	}
+ 	allowed &= urb->transfer_flags;
+--- a/drivers/usb/host/xhci-pci.c
++++ b/drivers/usb/host/xhci-pci.c
+@@ -463,6 +463,7 @@
+ 	if (pdev->vendor == PCI_VENDOR_ID_ASMEDIA &&
+ 		pdev->device == PCI_DEVICE_ID_ASMEDIA_1042A_XHCI) {
+ 		xhci->quirks |= XHCI_NO_64BIT_SUPPORT;
++		xhci->quirks |= XHCI_ASM1042A_BRIO_ISOC_SPLIT;
+ 	}
+ 	if (pdev->vendor == PCI_VENDOR_ID_ASMEDIA &&
+ 	    (pdev->device == PCI_DEVICE_ID_ASMEDIA_1142_XHCI ||
+--- a/drivers/usb/host/xhci-ring.c
++++ b/drivers/usb/host/xhci-ring.c
+@@ -52,7 +52,9 @@
+  *   endpoint rings; it generates events on the event ring for these.
+  */
+ 
++#include <linux/atomic.h>
+ #include <linux/jiffies.h>
++#include <linux/moduleparam.h>
+ #include <linux/scatterlist.h>
+ #include <linux/slab.h>
+ #include <linux/string_choices.h>
+@@ -686,85 +688,69 @@
+ 	return le64_to_cpu(ep_ctx->deq);
+ }
+ 
+-static int xhci_move_dequeue_past_td(struct xhci_hcd *xhci,
+-				unsigned int slot_id, unsigned int ep_index,
+-				unsigned int stream_id, struct xhci_td *td)
+-{
+-	struct xhci_virt_device *dev = xhci->devs[slot_id];
+-	struct xhci_virt_ep *ep = &dev->eps[ep_index];
+-	struct xhci_ring *ep_ring;
++/*
++ * Move the endpoint dequeue pointer to the next queued TD on ring->td_list or
++ * to enqueue if no TDs are queued (empty ring)
++ * All cancelled TDs on ring->td_list should be moved to ep->cancelled_td_list
++ * before calling this function
++ */
++static int xhci_move_deq_to_next_td(struct xhci_hcd *xhci,
++				    struct xhci_virt_ep *ep,
++				    unsigned int stream_id)
++{
+ 	struct xhci_command *cmd;
+-	struct xhci_segment *new_seg;
+-	union xhci_trb *new_deq;
++	struct xhci_ring *ring;
++	struct xhci_td *td;
++	dma_addr_t addr;
+ 	int new_cycle;
+-	dma_addr_t addr;
+-	u64 hw_dequeue;
+-	bool hw_dequeue_found = false;
+-	bool td_last_trb_found = false;
+ 	u32 trb_sct = 0;
+-	int ret;
+-
+-	ep_ring = xhci_triad_to_transfer_ring(xhci, slot_id,
+-			ep_index, stream_id);
+-	if (!ep_ring) {
++	int ret = 0;
++
++	ring = xhci_virt_ep_to_ring(xhci, ep, stream_id);
++	if (!ring) {
+ 		xhci_warn(xhci, "WARN can't find new dequeue, invalid stream ID %u\n",
+ 			  stream_id);
+ 		return -ENODEV;
+ 	}
+ 
+-	hw_dequeue = xhci_get_hw_deq(xhci, dev, ep_index, stream_id) & TR_DEQ_PTR_MASK;
+-	new_seg = ep_ring->deq_seg;
+-	new_deq = ep_ring->dequeue;
+-	new_cycle = le32_to_cpu(td->end_trb->generic.field[3]) & TRB_CYCLE;
+-
+-	/*
+-	 * Walk the ring until both the next TRB and hw_dequeue are found (don't
+-	 * move hw_dequeue back if it went forward due to a HW bug). Cycle state
+-	 * is loaded from a known good TRB, track later toggles to maintain it.
+-	 */
+-	do {
+-		if (!hw_dequeue_found && xhci_trb_virt_to_dma(new_seg, new_deq)
+-		    == (dma_addr_t)hw_dequeue) {
+-			hw_dequeue_found = true;
+-			if (td_last_trb_found)
+-				break;
+-		}
+-		if (new_deq == td->end_trb)
+-			td_last_trb_found = true;
+-
+-		if (td_last_trb_found && trb_is_link(new_deq) &&
+-		    link_trb_toggles_cycle(new_deq))
+-			new_cycle ^= 0x1;
+-
+-		next_trb(&new_seg, &new_deq);
+-
+-		/* Search wrapped around, bail out */
+-		if (new_deq == ep->ring->dequeue) {
+-			xhci_err(xhci, "Error: Failed finding new dequeue state\n");
+-			return -EINVAL;
+-		}
+-
+-	} while (!hw_dequeue_found || !td_last_trb_found);
+-
+-	/* Don't update the ring cycle state for the producer (us). */
+-	addr = xhci_trb_virt_to_dma(new_seg, new_deq);
+-	if (addr == 0) {
+-		xhci_warn(xhci, "Can't find dma of new dequeue ptr\n");
+-		xhci_warn(xhci, "deq seg = %p, deq ptr = %p\n", new_seg, new_deq);
+-		return -EINVAL;
+-	}
+-
+ 	if ((ep->ep_state & SET_DEQ_PENDING)) {
+-		xhci_warn(xhci, "Set TR Deq already pending, don't submit for %pad\n",
+-			  &addr);
++		xhci_warn(xhci, "Set TR Deq already pending\n");
+ 		return -EBUSY;
+ 	}
+ 
+ 	/* This function gets called from contexts where it cannot sleep */
+ 	cmd = xhci_alloc_command(xhci, false, GFP_ATOMIC);
+ 	if (!cmd) {
+-		xhci_warn(xhci, "Can't alloc Set TR Deq cmd %pad\n", &addr);
++		xhci_warn(xhci, "Can't alloc Set TR Deq cmd\n");
+ 		return -ENOMEM;
++	}
++
++	/*
++	 * Move dequeue to the beginning of next td, or to enqueue if ring is
++	 * empty. Avoid moving dequeue to a link trb (empty ring) as it causes
++	 * issues on some hosts. In that case advance the enqueue to next segment
++	 * before moving dequeue to it
++	 */
++
++	if (list_empty(&ring->td_list)) {
++		if (trb_is_link(ring->enqueue))
++			inc_enq_past_link(xhci, ring, 0);
++		ep->queued_deq_seg = ring->enq_seg;
++		ep->queued_deq_ptr = ring->enqueue;
++		new_cycle = ring->cycle_state;
++	} else {
++		td = list_first_entry(&ring->td_list, struct xhci_td, td_list);
++		ep->queued_deq_seg = td->start_seg;
++		ep->queued_deq_ptr = td->start_trb;
++		new_cycle = le32_to_cpu(td->start_trb->generic.field[3]) & TRB_CYCLE;
++	}
++
++	addr = xhci_trb_virt_to_dma(ep->queued_deq_seg, ep->queued_deq_ptr);
++	if (addr == 0) {
++		xhci_warn(xhci, "Can't find new dequeue dma of seg %p, ptr %p\n",
++			  ep->queued_deq_seg, ep->queued_deq_ptr);
++		ret = -EINVAL;
++		goto err_out;
+ 	}
+ 
+ 	if (stream_id)
+@@ -772,26 +758,30 @@
+ 	ret = queue_command(xhci, cmd,
+ 		lower_32_bits(addr) | trb_sct | new_cycle,
+ 		upper_32_bits(addr),
+-		STREAM_ID_FOR_TRB(stream_id), SLOT_ID_FOR_TRB(slot_id) |
+-		EP_INDEX_FOR_TRB(ep_index) | TRB_TYPE(TRB_SET_DEQ), false);
+-	if (ret < 0) {
+-		xhci_free_command(xhci, cmd);
+-		return ret;
+-	}
+-	ep->queued_deq_seg = new_seg;
+-	ep->queued_deq_ptr = new_deq;
++		STREAM_ID_FOR_TRB(stream_id), SLOT_ID_FOR_TRB(ep->vdev->slot_id) |
++		EP_INDEX_FOR_TRB(ep->ep_index) | TRB_TYPE(TRB_SET_DEQ), false);
++	if (ret < 0)
++		goto err_out;
+ 
+ 	xhci_dbg_trace(xhci, trace_xhci_dbg_cancel_urb,
+ 		       "Set TR Deq ptr 0x%llx, cycle %u\n", addr, new_cycle);
+ 
+-	/* Stop the TD queueing code from ringing the doorbell until
+-	 * this command completes.  The HC won't set the dequeue pointer
+-	 * if the ring is running, and ringing the doorbell starts the
+-	 * ring running.
++	/*
++	 * Stop the TD queueing code from ringing the doorbell until this
++	 * command completes. The HC won't set the dequeue pointer if the ring
++	 * is running, and ringing the doorbell starts the ring.
+ 	 */
+ 	ep->ep_state |= SET_DEQ_PENDING;
+ 	xhci_ring_cmd_db(xhci);
++
+ 	return 0;
++
++err_out:
++	xhci_free_command(xhci, cmd);
++	ep->queued_deq_seg = NULL;
++	ep->queued_deq_ptr = NULL;
++
++	return ret;
+ }
+ 
+ /* flip_cycle means flip the cycle bit of all but the first and last TRB.
+@@ -1055,7 +1045,6 @@
+ 	struct xhci_td		*cached_td = NULL;
+ 	struct xhci_ring	*ring;
+ 	u64			hw_deq;
+-	unsigned int		slot_id = ep->vdev->slot_id;
+ 	int			err;
+ 
+ 	/*
+@@ -1131,9 +1120,8 @@
+ 	if (!cached_td)
+ 		return 0;
+ 
+-	err = xhci_move_dequeue_past_td(xhci, slot_id, ep->ep_index,
+-					cached_td->urb->stream_id,
+-					cached_td);
++	err = xhci_move_deq_to_next_td(xhci, ep, cached_td->urb->stream_id);
++
+ 	if (err) {
+ 		/* Failed to move past cached td, just set cached TDs to no-op */
+ 		list_for_each_entry_safe(td, tmp_td, &ep->cancelled_td_list, cancelled_td_list) {
+@@ -2420,6 +2408,73 @@
+ 	remaining = EVENT_TRB_LEN(le32_to_cpu(event->transfer_len));
+ 	ep_trb_len = TRB_LEN(le32_to_cpu(ep_trb->generic.field[2]));
+ 
++	/* ED reports bytes transferred, not residual bytes in a data TRB. */
++	if ((le32_to_cpu(event->flags) & EVENT_DATA) &&
++	    TRB_FIELD_TO_TYPE(le32_to_cpu(ep_trb->generic.field[3])) == TRB_EVENT_DATA) {
++		switch (trb_comp_code) {
++		case COMP_STOPPED:
++		case COMP_STOPPED_SHORT_PACKET:
++		case COMP_STOPPED_LENGTH_INVALID:
++			/* Stop command owns cancellation and dequeue advancement. */
++			return;
++		default:
++			break;
++		}
++		if (remaining > requested ||
++		    (trb_comp_code == COMP_SUCCESS && remaining != requested)) {
++			dev_warn_ratelimited(xhci_to_hcd(xhci)->self.controller,
++				  "BRIO ED invalid length %u requested %u code %u\n",
++				  remaining, requested, trb_comp_code);
++			if ((td->urb->transfer_flags & URB_DMA_BIDIR_PREMAPPED) &&
++			    trb_comp_code == COMP_SUCCESS) {
++				dma_addr_t probe_dma = td->urb->transfer_dma + frame->offset;
++
++				dev_warn_ratelimited(xhci_to_hcd(xhci)->self.controller,
++					"BRIO DMA PROOF ED cookie=%016llx dma=%pad idx=%d reported=%u requested=%u\n",
++					(unsigned long long)le64_to_cpu(event->buffer),
++					&probe_dma, idx, remaining, requested);
++			}
++			if (!frame->status || !td->urb_length_set)
++				frame->status = -EPROTO;
++			if (!td->urb_length_set)
++				frame->actual_length = 0;
++		} else if (!td->urb_length_set) {
++			/* Preserve any earlier error; never manufacture valid data. */
++			if (trb_comp_code == COMP_SUCCESS || trb_comp_code == COMP_SHORT_PACKET) {
++				frame->status = td->error_mid_td ? -EPROTO : 0;
++				frame->actual_length = remaining;
++				if (!frame->status) {
++					if (trb_comp_code == COMP_SUCCESS)
++						dev_info_once(xhci_to_hcd(xhci)->self.controller,
++							"BRIO ED first full completion: %u bytes\n", remaining);
++					else
++						dev_info_once(xhci_to_hcd(xhci)->self.controller,
++							"BRIO ED first short completion: %u bytes\n", remaining);
++				}
++			} else {
++				switch (trb_comp_code) {
++				case COMP_MISSED_SERVICE_ERROR:
++					frame->status = -EXDEV;
++					break;
++				case COMP_BANDWIDTH_OVERRUN_ERROR:
++					frame->status = -ECOMM;
++					break;
++				case COMP_BABBLE_DETECTED_ERROR:
++				case COMP_ISOCH_BUFFER_OVERRUN:
++					frame->status = -EOVERFLOW;
++					break;
++				default:
++					frame->status = -EPROTO;
++					break;
++				}
++				frame->actual_length = 0;
++			}
++			td->urb->actual_length += frame->actual_length;
++		}
++		finish_td(xhci, ep, ep_ring, td, trb_comp_code);
++		return;
++	}
++
+ 	/* handle completion code */
+ 	switch (trb_comp_code) {
+ 	case COMP_SUCCESS:
+@@ -2627,6 +2682,134 @@
+ 	return NULL;
+ }
+ 
++/* Experimental, opt-in recovery for the observed ASM1042A BRIO case.
++ * Do not infer completion of arbitrary TDs from an out-of-range event.
++ * Limit to the first TD of a segment and the terminal successful event of
++ * its immediate successor within the same URB. An event contains no transfer
++ * generation identifier: stale events after ring reuse remain a hardware risk.
++ */
++static bool brio_resync;
++module_param(brio_resync, bool, 0444);
++MODULE_PARM_DESC(brio_resync, "Experimental BRIO one-TD segment-start recovery (default off)");
++
++static bool xhci_is_brio_isoc(struct xhci_hcd *xhci, struct urb *urb);
++
++/* Independent opt-in test: no FIX56 speculative skipping in ED mode. */
++static bool brio_event_data;
++module_param(brio_event_data, bool, 0444);
++MODULE_PARM_DESC(brio_event_data, "Experimental BRIO Event Data completions (requires brio_resync=0)");
++static bool brio_ed_aligned;
++module_param(brio_ed_aligned, bool, 0444);
++MODULE_PARM_DESC(brio_ed_aligned, "Experimental BRIO ED 15-slot TDs (requires brio_event_data=1)");
++static bool brio_ed_first_merge;
++module_param(brio_ed_first_merge, bool, 0444);
++MODULE_PARM_DESC(brio_ed_first_merge,
++                 "Experimental aligned BRIO ED: merge first two data blocks at segment start when DMA aligned");
++static bool brio_ed_tail_merge;
++module_param(brio_ed_tail_merge, bool, 0444);
++MODULE_PARM_DESC(brio_ed_tail_merge,
++                 "Experimental aligned BRIO ED: merge final two data blocks at segment start when DMA aligned");
++static atomic64_t brio_ed_seq = ATOMIC64_INIT(0x4252494f00000000ULL);
++
++static bool brio_use_ed(struct xhci_hcd *xhci, struct urb *urb)
++{
++	/* Select by the negotiated endpoint geometry, not by device ID alone.
++	 * The endpoint descriptor is stable for the lifetime of its ring.
++	 * Keep the per-URB alignment/length checks in prepare for ED mode.
++	 */
++	return brio_event_data && !brio_resync && xhci_is_brio_isoc(xhci, urb) &&
++	       usb_endpoint_xfer_isoc(&urb->ep->desc) &&
++	       xhci_usb_endpoint_maxp(urb->dev, urb->ep) == 1024 &&
++	       urb->ep->desc.bInterval == 1 &&
++	       usb_endpoint_max_periodic_payload(urb->dev, urb->ep) == 15360;
++}
++
++static bool brio_td_has_ed(struct xhci_hcd *xhci, struct xhci_td *td)
++{
++	return brio_use_ed(xhci, td->urb) &&
++	       TRB_FIELD_TO_TYPE(le32_to_cpu(td->end_trb->generic.field[3])) == TRB_EVENT_DATA;
++}
++
++/* A cookie is data, never a pointer. Match only live TDs on this endpoint.
++ * Permit native missed-service / recorded mid-TD error handling, not guessing
++ * that an arbitrary subsequent cookie authorizes completing preceding TDs.
++ */
++static struct xhci_td *brio_find_ed(struct xhci_hcd *xhci,
++				    struct xhci_ring *ring, u64 cookie,
++				    bool search_later)
++{
++	struct xhci_td *td;
++
++	list_for_each_entry(td, &ring->td_list, td_list) {
++		if (brio_td_has_ed(xhci, td) &&
++		    cookie == ((u64)le32_to_cpu(td->end_trb->generic.field[1]) << 32 |
++			       le32_to_cpu(td->end_trb->generic.field[0])))
++			return td;
++		if (!search_later)
++			break;
++	}
++	return NULL;
++}
++
++static bool brio_can_skip_one_td(struct xhci_hcd *xhci,
++				 struct xhci_virt_ep *ep,
++				 struct xhci_ring *ring,
++				 struct xhci_td *td,
++				 struct xhci_ep_ctx *ctx,
++				 struct xhci_transfer_event *event)
++{
++	struct xhci_td *next;
++	struct urb_priv *priv;
++	struct usb_iso_packet_descriptor *frame;
++	unsigned int idx;
++	u32 event_len = le32_to_cpu(event->transfer_len);
++	u32 flags = le32_to_cpu(event->flags);
++	dma_addr_t dma = le64_to_cpu(event->buffer);
++
++	if (ring->type != TYPE_ISOC || ep->skip ||
++	    xhci_spurious_success_tx_event(xhci, ring) ||
++	    (xhci->xhc_state & XHCI_STATE_DYING) ||
++	    (ep->ep_state & (EP_STOP_CMD_PENDING | SET_DEQ_PENDING | EP_HALTED)) ||
++	    GET_EP_CTX_STATE(ctx) != EP_STATE_RUNNING ||
++	    !list_empty(&ep->cancelled_td_list) ||
++	    !xhci_is_brio_isoc(xhci, td->urb) || td->urb->unlinked ||
++	    td->error_mid_td || td->urb_length_set ||
++	    GET_COMP_CODE(event_len) != COMP_SUCCESS || EVENT_TRB_LEN(event_len) ||
++	    (flags & EVENT_DATA))
++		return false;
++
++	if (ring->deq_seg != td->start_seg || ring->dequeue != td->start_trb ||
++	    td->start_seg != td->end_seg ||
++	    td->start_trb != td->start_seg->trbs ||
++	    td->end_trb != td->start_trb + 14 ||
++	    list_is_last(&td->td_list, &ring->td_list))
++		return false;
++
++	next = list_next_entry(td, td_list);
++	if (next->urb != td->urb || next->error_mid_td || next->urb_length_set ||
++	    next->start_seg != td->start_seg || next->end_seg != td->start_seg ||
++	    next->start_trb != td->end_trb + 1 ||
++	    next->end_trb != next->start_trb + 14 ||
++	    !list_empty(&td->cancelled_td_list) ||
++	    !list_empty(&next->cancelled_td_list) ||
++	    dma != xhci_trb_virt_to_dma(next->end_seg, next->end_trb) ||
++	    !(le32_to_cpu(td->end_trb->generic.field[3]) & TRB_IOC) ||
++	    !(le32_to_cpu(next->end_trb->generic.field[3]) & TRB_IOC) ||
++	    TRB_FIELD_TO_TYPE(le32_to_cpu(td->start_trb->generic.field[3])) != TRB_ISOC ||
++	    TRB_FIELD_TO_TYPE(le32_to_cpu(next->start_trb->generic.field[3])) != TRB_ISOC)
++		return false;
++
++	priv = td->urb->hcpriv;
++	if (!priv)
++		return false;
++	idx = priv->num_tds_done;
++	if (idx + 1 >= priv->num_tds || idx + 1 >= td->urb->number_of_packets ||
++	    td != &priv->td[idx] || next != &priv->td[idx + 1])
++		return false;
++	frame = &td->urb->iso_frame_desc[idx];
++	return frame->status == -EXDEV && !frame->actual_length;
++}
++
+ /*
+  * If this function returns an error condition, it means it got a Transfer
+  * event with a corrupted Slot ID, Endpoint ID, or TRB DMA address.
+@@ -2647,6 +2830,9 @@
+ 	struct xhci_ep_ctx *ep_ctx;
+ 	u32 trb_comp_code;
+ 	bool ring_xrun_event = false;
++	bool ed = brio_event_data && !brio_resync &&
++		  (xhci->quirks & XHCI_ASM1042A_BRIO_ISOC_SPLIT) &&
++		  (le32_to_cpu(event->flags) & EVENT_DATA);
+ 
+ 	slot_id = TRB_TO_SLOT_ID(le32_to_cpu(event->flags));
+ 	ep_index = TRB_TO_EP_ID(le32_to_cpu(event->flags)) - 1;
+@@ -2659,7 +2845,8 @@
+ 		goto err_out;
+ 	}
+ 
+-	ep_ring = xhci_dma_to_transfer_ring(ep, ep_trb_dma);
++	/* Event Data payload is not a DMA address. Isoc has no streams. */
++	ep_ring = ed ? ep->ring : xhci_dma_to_transfer_ring(ep, ep_trb_dma);
+ 	ep_ctx = xhci_get_ep_ctx(xhci, ep->vdev->out_ctx, ep_index);
+ 
+ 	if (GET_EP_CTX_STATE(ep_ctx) == EP_STATE_DISABLED) {
+@@ -2669,11 +2856,56 @@
+ 		goto err_out;
+ 	}
+ 
++	if (ed) {
++		struct xhci_td *head, *match;
++		u64 cookie = le64_to_cpu(event->buffer);
++
++		if (!brio_event_data || brio_resync || !ep_ring || ep_ring->type != TYPE_ISOC)
++			goto err_out;
++		head = list_first_entry_or_null(&ep_ring->td_list, struct xhci_td, td_list);
++		if (!head || !brio_use_ed(xhci, head->urb))
++			goto err_out;
++		match = brio_find_ed(xhci, ep_ring, cookie, ep->skip ||
++				     trb_comp_code == COMP_MISSED_SERVICE_ERROR);
++		/* A previously recorded mid-TD error permits only the next TD. */
++		if (!match && head->error_mid_td && !list_is_last(&head->td_list, &ep_ring->td_list)) {
++			struct xhci_td *next = list_next_entry(head, td_list);
++
++			match = brio_find_ed(xhci, ep_ring, cookie, true);
++			if (match != next)
++				match = NULL;
++		}
++		if (!match) {
++			dev_warn_ratelimited(xhci_to_hcd(xhci)->self.controller,
++				  "BRIO ED unexpected cookie %016llx code %u\n",
++				  (unsigned long long)cookie, trb_comp_code);
++			return -ESHUTDOWN;
++		}
++		ep_trb_dma = xhci_trb_virt_to_dma(match->end_seg, match->end_trb);
++		if (!ep_trb_dma)
++			goto err_out;
++	}
++
+ 	if (!ep_ring)
+ 		return handle_transferless_tx_event(xhci, ep, trb_comp_code);
+ 
+ 	/* find the transfer trb this events points to */
+ 	ep_trb = xhci_dma_to_trb(ep_ring->deq_seg, ep_trb_dma, NULL);
++	if (ed && !ep_trb)
++		goto err_out;
++
++	if (!ed && brio_event_data && !brio_resync && ep_ring->type == TYPE_ISOC &&
++	    (trb_comp_code == COMP_SUCCESS || trb_comp_code == COMP_SHORT_PACKET)) {
++		struct xhci_td *head = list_first_entry_or_null(&ep_ring->td_list,
++								 struct xhci_td, td_list);
++
++		if (head && brio_use_ed(xhci, head->urb)) {
++			dev_warn_ratelimited(xhci_to_hcd(xhci)->self.controller,
++				  "BRIO ED unexpected native completion code %u dma %pad\n",
++				  trb_comp_code, &ep_trb_dma);
++			return -ESHUTDOWN;
++		}
++	}
+ 
+ 	/* Look for common error cases */
+ 	switch (trb_comp_code) {
+@@ -2681,7 +2913,7 @@
+ 	 * transfer type
+ 	 */
+ 	case COMP_SUCCESS:
+-		if (EVENT_TRB_LEN(le32_to_cpu(event->transfer_len)) != 0) {
++		if (!ed && EVENT_TRB_LEN(le32_to_cpu(event->transfer_len)) != 0) {
+ 			trb_comp_code = COMP_SHORT_PACKET;
+ 			xhci_dbg(xhci, "Successful completion on short TX for slot %u ep %u with last td comp code %d\n",
+ 				 slot_id, ep_index, ep_ring->old_trb_comp_code);
+@@ -2819,6 +3051,8 @@
+ 	if (td && td->error_mid_td && !trb_in_td(td, ep_trb_dma)) {
+ 		xhci_dbg(xhci, "Missing TD completion event after mid TD error\n");
+ 		xhci_dequeue_td(xhci, td, ep_ring, td->status);
++		if (ed)
++			td = NULL;
+ 	}
+ 
+ 	/*
+@@ -2853,6 +3087,21 @@
+ 
+ 		/* Is this TRB not part of the currently executing TD? */
+ 		if (!trb_in_td(td, ep_trb_dma)) {
++
++			/* Same-URB successor only: skipping cannot give back the URB. */
++			if (ep_trb && brio_can_skip_one_td(xhci, ep, ep_ring, td, ep_ctx, event)) {
++				dev_warn_ratelimited(xhci_to_hcd(xhci)->self.controller,
++					"BRIO FIX56 candidate: dma %pad raw_len %08x flags %08x prev_code %u td_index %d enabled %d\n",
++					&ep_trb_dma, le32_to_cpu(event->transfer_len),
++					le32_to_cpu(event->flags), ep_ring->old_trb_comp_code,
++					((struct urb_priv *)td->urb->hcpriv)->num_tds_done, brio_resync);
++				if (brio_resync) {
++					/* Missing packet stays -EXDEV/0, never invent data. */
++					xhci_dequeue_td(xhci, td, ep_ring, 0);
++					td = list_first_entry(&ep_ring->td_list, struct xhci_td, td_list);
++					break;
++				}
++			}
+ 
+ 			if (ep->skip && usb_endpoint_xfer_isoc(&td->urb->ep->desc)) {
+ 				/* this event is unlikely to match any TD, don't skip them all */
+@@ -3415,14 +3664,52 @@
+ 	return num_trbs;
+ }
+ 
+-static unsigned int count_isoc_trbs_needed(struct urb *urb, int i)
++/*
++ * Experimental ASM1042A workaround for Logitech BRIO SuperSpeed video IN.
++ * Split the DMA buffers, not the isochronous service intervals (TDs).
++ * Keep the setting read-only at runtime so reservation and enqueue agree.
++ * 16 restores the standard 64 KiB TRB boundary for A/B comparison.
++ */
++static unsigned int brio_isoc_shift = 12;
++module_param(brio_isoc_shift, uint, 0444);
++MODULE_PARM_DESC(brio_isoc_shift,
++	"ASM1042A BRIO isoc IN TRB boundary shift (10..16, default 12)");
++
++static bool xhci_is_brio_isoc(struct xhci_hcd *xhci, struct urb *urb)
++{
++	return (xhci->quirks & XHCI_ASM1042A_BRIO_ISOC_SPLIT) &&
++	       urb->dev->speed >= USB_SPEED_SUPER &&
++	       usb_urb_dir_in(urb) &&
++	       le16_to_cpu(urb->dev->descriptor.idVendor) == 0x046d &&
++	       le16_to_cpu(urb->dev->descriptor.idProduct) == 0x085e &&
++	       urb->ep->desc.bEndpointAddress == 0x81;
++}
++
++static unsigned int xhci_isoc_trb_buf_size(struct xhci_hcd *xhci,
++					 struct urb *urb)
++{
++	unsigned int shift = brio_isoc_shift;
++
++	if (!xhci_is_brio_isoc(xhci, urb))
++		return TRB_MAX_BUFF_SIZE;
++
++	if (shift < 10 || shift > 16)
++		shift = 12;
++
++	return 1U << shift;
++}
++
++static unsigned int count_isoc_trbs_needed(struct urb *urb, int i,
++					  unsigned int buf_size)
+ {
+ 	u64 addr, len;
+-
+-	addr = (u64) (urb->transfer_dma + urb->iso_frame_desc[i].offset);
++	unsigned int num_trbs;
++
++	addr = (u64)urb->transfer_dma + urb->iso_frame_desc[i].offset;
+ 	len = urb->iso_frame_desc[i].length;
+-
+-	return count_trbs(addr, len);
++	num_trbs = DIV_ROUND_UP(len + (addr & (buf_size - 1)), buf_size);
++
++	return num_trbs ? num_trbs : 1;
+ }
+ 
+ static void check_trb_math(struct urb *urb, int running_total)
+@@ -4100,6 +4387,9 @@
+ 	bool more_trbs_coming;
+ 	struct xhci_virt_ep *xep;
+ 	int frame_id;
++	unsigned int buf_size = xhci_isoc_trb_buf_size(xhci, urb);
++	bool use_ed = brio_use_ed(xhci, urb);
++	bool align_ed = use_ed && brio_ed_aligned;
+ 
+ 	xep = &xhci->devs[slot_id]->eps[ep_index];
+ 	ep_ring = xhci->devs[slot_id]->eps[ep_index].ring;
+@@ -4120,6 +4410,7 @@
+ 		unsigned int total_pkt_count, max_pkt;
+ 		unsigned int burst_count, last_burst_pkt_count;
+ 		u32 sia_frame_id;
++		bool merge_first, merge_tail;
+ 
+ 		first_trb = true;
+ 		running_total = 0;
+@@ -4136,16 +4427,34 @@
+ 		last_burst_pkt_count = xhci_get_last_burst_packet_count(xhci,
+ 							urb, total_pkt_count);
+ 
+-		trbs_per_td = count_isoc_trbs_needed(urb, i);
++		trbs_per_td = align_ed ? 14 : count_isoc_trbs_needed(urb, i, buf_size);
+ 
+ 		ret = prepare_transfer(xhci, xhci->devs[slot_id], ep_index,
+-				urb->stream_id, trbs_per_td, urb, i, mem_flags);
++				urb->stream_id, trbs_per_td + use_ed, urb, i, mem_flags);
+ 		if (ret < 0) {
+ 			if (i == 0)
+ 				return ret;
+ 			goto cleanup;
+ 		}
+ 		td = &urb_priv->td[i];
++		/* In the probe, only the first TD after a Link is eligible.
++		 * Keep odd 1 KiB DMA bases on the original FIX58 layout.
++		 * prepare_transfer has already followed any Link TRB.
++		 */
++		/* Tail merge replaces the interior merge only for odd 1 KiB
++		 * bases at segment start. The final pair is 2 KiB aligned,
++		 * therefore cannot cross a 64 KiB boundary.
++		 */
++		merge_tail = align_ed && brio_ed_tail_merge &&
++			td->start_trb == td->start_seg->trbs && (addr & 2047) == 1024;
++		merge_first = align_ed && brio_ed_first_merge && !merge_tail &&
++			td->start_trb == td->start_seg->trbs && !(addr & 2047);
++		if (merge_tail)
++			dev_info_once(xhci_to_hcd(xhci)->self.controller,
++				      "BRIO ED TAIL MERGE: slot 0, 2048 bytes\n");
++		if (merge_first)
++			dev_info_once(xhci_to_hcd(xhci)->self.controller,
++				      "BRIO ED FIRST MERGE: slot 0, 2048 bytes\n");
+ 		/* use SIA as default, if frame id is used overwrite it */
+ 		sia_frame_id = TRB_SIA;
+ 		if (!(urb->transfer_flags & URB_ISO_ASAP) &&
+@@ -4178,13 +4487,15 @@
+ 					ep_ring->cycle_state;
+ 
+ 			/* Only set interrupt on short packet for IN EPs */
+-			if (usb_urb_dir_in(urb))
++			if (usb_urb_dir_in(urb) && !use_ed)
+ 				field |= TRB_ISP;
+ 
+ 			/* Set the chain bit for all except the last TRB  */
+-			if (j < trbs_per_td - 1) {
++			if (j < trbs_per_td - 1 || use_ed) {
+ 				more_trbs_coming = true;
+ 				field |= TRB_CHAIN;
++				if (use_ed && j == trbs_per_td - 1)
++					field |= TRB_ENT;
+ 			} else {
+ 				more_trbs_coming = false;
+ 				td->end_trb = ep_ring->enqueue;
+@@ -4194,14 +4505,24 @@
+ 					field |= TRB_BEI;
+ 			}
+ 			/* Calculate TRB length */
+-			trb_buff_len = TRB_BUFF_LEN_UP_TO_BOUNDARY(addr);
++			trb_buff_len = buf_size - (addr & (buf_size - 1));
++			/* Exactly one aligned merge, either at the start (probe)
++			 * or at the existing interior position (FIX58 control).
++			 * Preserve packet count, TD size, ENT, ED and ring lattice.
++			 */
++			if (align_ed && !(addr & 2047) &&
++			    ((merge_tail && running_total == 13312) ||
++			     (merge_first && running_total == 0) ||
++			     (!merge_tail && !merge_first &&
++			      (running_total == 6144 || running_total == 7168))))
++				trb_buff_len = 2048;
+ 			if (trb_buff_len > td_remain_len)
+ 				trb_buff_len = td_remain_len;
+ 
+ 			/* Set the TRB length, TD size, & interrupter fields. */
+ 			remainder = xhci_td_remainder(xhci, running_total,
+ 						   trb_buff_len, td_len,
+-						   urb, more_trbs_coming);
++						   urb, j < trbs_per_td - 1);
+ 
+ 			length_field = TRB_LEN(trb_buff_len) |
+ 				TRB_INTR_TARGET(0);
+@@ -4222,6 +4543,18 @@
+ 
+ 			addr += trb_buff_len;
+ 			td_remain_len -= trb_buff_len;
++		}
++
++		if (use_ed) {
++			u64 cookie = atomic64_inc_return(&brio_ed_seq);
++
++			td->end_trb = ep_ring->enqueue;
++			td->end_seg = ep_ring->enq_seg;
++			field = TRB_TYPE(TRB_EVENT_DATA) | TRB_IOC | ep_ring->cycle_state;
++			if (trb_block_event_intr(xhci, num_tds, i, ir))
++				field |= TRB_BEI;
++			queue_trb(xhci, ep_ring, false, lower_32_bits(cookie),
++				  upper_32_bits(cookie), TRB_INTR_TARGET(0), field);
+ 		}
+ 
+ 		/* Check TD length */
+@@ -4286,6 +4619,9 @@
+ 	int ret;
+ 	struct xhci_virt_ep *xep;
+ 	int ist;
++	unsigned int buf_size = xhci_isoc_trb_buf_size(xhci, urb);
++	bool use_ed = brio_use_ed(xhci, urb);
++	bool align_ed = use_ed && brio_ed_aligned;
+ 
+ 	xdev = xhci->devs[slot_id];
+ 	xep = &xhci->devs[slot_id]->eps[ep_index];
+@@ -4294,8 +4630,42 @@
+ 
+ 	num_trbs = 0;
+ 	num_tds = urb->number_of_packets;
++	if (brio_event_data && !brio_resync && xhci_is_brio_isoc(xhci, urb) && !use_ed)
++		dev_info_once(xhci_to_hcd(xhci)->self.controller,
++			      "BRIO FIX81 native completion for non-ED endpoint payload=%u\n",
++			      usb_endpoint_max_periodic_payload(urb->dev, urb->ep));
++	if (use_ed) {
++		/* First hardware trial: only the verified BRIO geometry. A link
++		 * inside a TD must occur at a USB packet boundary.
++		 */
++		if (buf_size != 1024 || xhci_usb_endpoint_maxp(urb->dev, urb->ep) != 1024 ||
++		    urb->stream_id || num_tds < 1)
++			return -EINVAL;
++		for (i = 0; i < num_tds; i++) {
++			if ((((u64)urb->transfer_dma + urb->iso_frame_desc[i].offset) & 1023) ||
++			    urb->iso_frame_desc[i].length != 15360) {
++				xhci_warn(xhci, "BRIO ED unsupported packet geometry len=%u dma_mod1024=%llu\n",
++					  urb->iso_frame_desc[i].length,
++					  (unsigned long long)(((u64)urb->transfer_dma +
++						urb->iso_frame_desc[i].offset) & 1023));
++				return -EINVAL;
++			}
++		}
++	}
++	/* 255 usable slots / 15 = 17 whole TDs. Reject a reused ring
++	 * whose enqueue is not on this lattice, before publishing any TD.
++	 * The Link slot itself (255) is legal: prepare_ring follows it.
++	 */
++	if (align_ed && ((ep_ring->enqueue - ep_ring->enq_seg->trbs) % 15 ||
++			 (TRBS_PER_SEGMENT - 1) % 15)) {
++		xhci_warn(xhci, "BRIO ED ALIGN unsupported ring offset\n");
++		return -EINVAL;
++	}
++	if (align_ed)
++		dev_info_once(xhci_to_hcd(xhci)->self.controller,
++			      "BRIO ED ALIGN: 14 data TRBs + ED, 15360 bytes\n");
+ 	for (i = 0; i < num_tds; i++)
+-		num_trbs += count_isoc_trbs_needed(urb, i);
++		num_trbs += align_ed ? 15 : count_isoc_trbs_needed(urb, i, buf_size) + use_ed;
+ 
+ 	/* Check the ring to guarantee there is enough room for the whole urb.
+ 	 * Do not insert any td of the urb to the ring if the check failed.
+--- a/drivers/usb/host/xhci.h
++++ b/drivers/usb/host/xhci.h
+@@ -1648,6 +1648,7 @@
+ #define XHCI_CDNS_SCTX_QUIRK	BIT_ULL(48)
+ #define XHCI_ETRON_HOST	BIT_ULL(49)
+ #define XHCI_LIMIT_ENDPOINT_INTERVAL_9 BIT_ULL(50)
++#define XHCI_ASM1042A_BRIO_ISOC_SPLIT	BIT_ULL(51)
+ 
+ 	unsigned int		num_active_eps;
+ 	unsigned int		limit_active_eps;
+--- a/include/linux/usb.h
++++ b/include/linux/usb.h
+@@ -1399,6 +1399,7 @@
+ #define URB_NO_INTERRUPT	0x0080	/* HINT: no non-error interrupt
+ 					 * needed */
+ #define URB_FREE_BUFFER		0x0100	/* Free transfer buffer with the URB */
++#define URB_DMA_BIDIR_PREMAPPED	0x0400	/* premapped IN isoc sgt allocated DMA_BIDIRECTIONAL */
+ 
+ /* The following flags are used internally by usbcore and HCDs */
+ #define URB_DIR_IN		0x0200	/* Transfer from device to host */

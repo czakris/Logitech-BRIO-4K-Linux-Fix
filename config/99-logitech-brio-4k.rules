@@ -1,0 +1,1 @@
+ACTION=="add", SUBSYSTEM=="video4linux", ATTRS{idVendor}=="046d", ATTRS{idProduct}=="085e", RUN+="/usr/local/libexec/logitech-brio-4k-exposure %k"

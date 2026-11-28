@@ -1,0 +1,11 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-only
+set -eu
+case "${1:-}" in video[0-9]*) ;; *) exit 1;; esac
+case "${1#video}" in ""|*[!0-9]*) exit 1;; esac
+node=/dev/$1
+[ -c "$node" ] || exit 1
+command -v v4l2-ctl >/dev/null || exit 1
+controls=$(v4l2-ctl -d "$node" --list-ctrls) || exit 1
+printf '%s\n' "$controls" | grep -Eq '^[[:space:]]*exposure_dynamic_framerate[[:space:]]' || exit 0
+v4l2-ctl -d "$node" --set-ctrl=exposure_dynamic_framerate=0

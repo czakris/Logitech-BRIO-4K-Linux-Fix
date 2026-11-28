@@ -1,0 +1,2 @@
+# Template only. Append to the patched kernel boot entry; UVC cmdline loading needs validation.
+xhci_hcd.brio_ed_aligned=1 xhci_hcd.brio_ed_first_merge=0 xhci_hcd.brio_ed_tail_merge=1 xhci_hcd.brio_event_data=1 xhci_hcd.brio_isoc_shift=10 xhci_hcd.brio_resync=0 uvcvideo.brio_dma_proof=1 uvcvideo.brio_drain=1 uvcvideo.brio_no_sentinel=0 uvcvideo.brio_reason_trace=0 uvcvideo.brio_urb4=1
