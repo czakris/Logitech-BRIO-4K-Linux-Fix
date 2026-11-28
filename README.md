@@ -31,8 +31,6 @@ The last command modifies eight source files and backs them up locally. No autom
 
 The patch modifies UVC, xHCI, USB Core and a shared USB header. A stock kernel cannot be fixed by replacing UVC alone. Rebuild all affected dependencies using matching Kbuild artifacts when available; a full build may be necessary. Use the existing kernel configuration and the distribution's supported build/install workflow. Keep a recoverable original kernel before replacing any installed artifacts. See [installation details](docs/INSTALLATION.md) for limitations, boot options, and experimental Artix helpers.
 
-No network-driver patches or binaries are included. External modules (including Broadcom wl) may be affected by a kernel replacement; the experimental Artix deployment helper refuses such configurations. No claim of support for other distributions or kernel versions.
-
 ## Licensing
 
 Linux changes retain upstream per-file licensing (GPL v2 compatible). Original independent scripts, configuration templates and documentation: GNU GPL-3.0-only. See [LICENSES](LICENSES/README.md) and [provenance](docs/PROVENANCE.md). No kernel images or binary modules are distributed.
