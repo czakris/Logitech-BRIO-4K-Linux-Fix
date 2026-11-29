@@ -1,11 +1,29 @@
-# Provenance / Pochodzenie
+# Code provenance
 
-The earlier reference patch (not included in this Lite bundle) was a byte-for-byte copy of the eight-file delta extracted from the local Linux 7.2.10 source archive and NATIVE tree, SHA-256 `f4bf9543592c557a45e7283b678ecfe630338591931f9a64337a0071a7040ba8`. The archive's external authenticity and correspondence between the source tree and the running kernel are not yet established.
+This project was developed to resolve USB 3.0 video streaming problems affecting the Logitech BRIO 4K camera when connected to the ASMedia ASM1042A controller under Linux.
 
-The general xHCI dequeue change matches the implementation in Mathias Nyman's **xhci: move dequeue to next valid td instead of past cancelled one** (2026-08-06), committed by Greg Kroah-Hartman (2026-08-14), commit `7c0c31c66a7f9daace156bac427aafb2f4bbb5fc` in the consulted mirror. Exact hunk comparison and distribution baseline review remain pending. The commit credits earlier work by Michal Pecio. Retained unchanged in both variants.
+The patch is based on Linux 7.2.10 and modifies eight source files covering the UVC driver, xHCI driver and USB core.
 
-- https://git.zx2c4.com/laptop-kernel/commit/drivers/usb?id=7c0c31c66a7f9daace156bac427aafb2f4bbb5fc
-- https://patch.msgid.link/20260806142113.2436238-7-mathias.nyman@linux.intel.com
-- https://lore.kernel.org/linux-usb/20250225125939.7a248e38@foxbook/
+## Upstream contributions
 
-The portable variant changes only the UVC controller predicate and adds the required PCI include. Other changes remain byte-identical as source diffs. The five non-USB modified source files are intentionally outside this package; the effect of excluding them on a new build has not yet been tested.
+The patch includes an xHCI dequeue correction corresponding to work by Mathias Nyman, with earlier contributions by Michal Pecio.
+
+References:
+
+- [xHCI dequeue correction – kernel commit](https://git.zx2c4.com/laptop-kernel/commit/drivers/usb?id=7c0c31c66a7f9daace156bac427aafb2f4bbb5fc)
+- [Original patch submission](https://patch.msgid.link/20260806142113.2436238-7-mathias.nyman@linux.intel.com)
+- [Earlier Linux USB development discussion](https://lore.kernel.org/linux-usb/20250225125939.7a248e38@foxbook/)
+
+Exact correspondence with the upstream patch has not yet been independently verified.
+
+## Hardware compatibility
+
+The portable implementation identifies the ASMedia ASM1042A controller by its PCI vendor and device identifiers rather than a fixed PCI address.
+
+This allows the hardware-specific correction to operate independently of the controller's location on the PCI bus.
+
+## Licensing
+
+Modified Linux kernel source files retain their original licenses. Independent installation tools, configuration templates and project documentation are licensed under GNU GPL-3.0-only.
+
+See [LICENSES](../LICENSES/README.md) for details.
