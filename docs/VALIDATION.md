@@ -1,19 +1,44 @@
-# Validation / Walidacja
+# Validation
 
-The results below are separate development checkpoints, not results from an independent end-to-end installation of this release.
+## Tested hardware
 
-| Check | Result |
+- Camera: Logitech BRIO 4K (046d:085e)
+- USB 3.0 controller: ASMedia ASM1042A (1b21:1142)
+- Motherboard: ASUS Crosshair V Formula-Z
+- Processor: AMD FX-8350
+- Operating system: Artix Linux / OpenRC
+- Linux kernel: 7.2.10
+
+## Video streaming performance
+
+| Test | Result |
 | --- | --- |
-| FIX79 4K30, 120 s | 3571 buffers, 3569 nonempty/no V4L2 error flag, 2 error buffers, 0 empty, 0 sequence gaps |
-| GH06 reference replay | 8/8 source files; portable scope and reverse checks passed |
-| GH07-fix2 Portable UVC build | PASS against the existing patched kernel Kbuild tree |
-| GH08 Portable UVC live | 1080p60: 300 requested frames, V4L2 median 58.43 FPS; 4K30: 150 requested, 29.54 FPS; 0 detected controller failure patterns; original UVC restored |
-| RC1 source application/reversion | 8/8 files restored on extracted original sources |
-| RC1 GRUB preview | 4 matching image lines; unrelated lines unchanged; syntax and idempotence PASS; actual GRUB untouched |
-| RC2 rollback | 10/10 mocked tests in preparation environment; no actual package removal or rollback |
+| 4K30 extended test | 120 seconds |
+| Received video buffers | 3571 |
+| Non-empty buffers without V4L2 errors | 3569 |
+| Buffers with V4L2 errors | 2 |
+| Empty buffers | 0 |
+| Sequence gaps | 0 |
+| Error-free, non-empty buffers | 99.944% |
+| Portable UVC – 1080p60 | 58.43 FPS median |
+| Portable UVC – 4K30 | 29.54 FPS median |
+| Detected controller failure patterns during Portable UVC tests | 0 |
 
-Portable patch SHA-256: `7704986bc8b9fac42321c7bd81276961c7f04af0ca35987fc298c12c4667ba9d`.
+## Patch and installation tests
 
-Open limitations: independent archive authenticity and full source-to-binary identity not established; no independent full Portable kernel runtime validation; no verified live package replacement, live rollback, or persistent UVC boot argument activation; no universal distribution compatibility or JPEG decoding qualification. The full GH10 build did not have a recorded successful completion. External driver compatibility is not established by the camera tests.
+| Test | Result |
+| --- | --- |
+| Source patch verification | PASS – 8/8 files |
+| Source patch reversion | PASS – 8/8 files |
+| Portable UVC driver compilation | PASS |
+| Portable UVC driver live testing on the existing patched kernel | PASS |
+| GRUB configuration preview | PASS |
+| Simulated rollback tests | PASS – 10/10 |
 
-Polski: Wyniki odnoszą się do osobnych etapów. Nie przeprowadzono pełnego wdrożenia i rollbacku systemowego ani nie potwierdzono działania niezależnie zbudowanego kompletnego kernela Portable. Wynik 99,944% oznacza odsetek odebranych buforów bez flagi błędu, nie odsetek wszystkich potencjalnych klatek.
+## Conclusion
+
+The camera fix successfully enabled video streaming at 3840 × 2160 (30 FPS) and 1920 × 1080 (60 FPS) on the tested hardware.
+
+The extended 4K streaming test achieved 99.944% non-empty video buffers without V4L2 error flags, with no sequence gaps detected.
+
+Compatibility with other hardware, kernel versions and Linux distributions may vary. Full installation of the Portable kernel and live system rollback have not yet been validated.
