@@ -1,42 +1,234 @@
-# Logitech BRIO 4K – Linux Camera Fix (Lite)
+# Logitech BRIO 4K – Installation Guide
 
-Source patch for USB 3.0 streaming issues, ASMedia ASM1042A controller failures, xHCI/UVC errors and unstable 4K30 / 1080p60 webcam capture. This is an experimental source release (v0.1), **not a system installer**. The ZIP contains the editable sources of the patch, helper scripts and configuration templates; no kernel image or modules are distributed.
+This patch addresses USB 3.0 streaming issues, frame loss, xHCI/UVC errors and controller failures affecting the Logitech BRIO 4K webcam, particularly when connected to the ASMedia ASM1042A USB 3.0 controller.
 
-Use Python 3 and Git with an existing user-owned Linux 7.2.10 source tree, not installed headers. Do not edit or build that tree concurrently.
+## Prerequisites
 
-```sh
-python3 apply.py check --source /path/to/linux
-python3 apply.py apply --source /path/to/linux
+- Python 3 and Git.
+- A complete, writable Linux kernel source tree compatible with the patch.
+- Standard kernel build tools appropriate for your Linux distribution.
+
+The patch was developed against Linux 7.2.10. Other kernel versions may require adaptation.
+
+## 1. Download
+
+Clone the repository:
+
+```bash
+git clone https://github.com/czakris/Logitech-BRIO-4K-Linux-Fix.git
+cd Logitech-BRIO-4K-Linux-Fix
 ```
 
-`check` is read-only and tests patch context, not source authenticity or binary compatibility. `apply` backs up just the eight touched files with SHA256 verification in a private `BRIO-LITE-BACKUP.*` directory in the user's home (`--backup-parent` overrides the parent), then applies the patch. `revert` reverses the source patch and also backs up the files. No downloads, full-tree copies, packages, compilation, root privileges, boot configuration or network changes. If interrupted, retain the backup and inspect the source state before proceeding.
+Verify the downloaded files and check the available hardware:
 
-Build using your existing compatible kernel configuration and Kbuild artifacts if available. The patch also changes USB Core, xHCI and a shared USB header. A standalone UVC module cannot fix a stock kernel with built-in xHCI. Kbuild must rebuild any affected dependencies; a full build may be necessary if matching build artifacts are unavailable. Do not force reuse of incompatible objects or modules. In-place system installation and rollback have not yet been validated. Verify the entire kernel/module set, initramfs, DKMS, signing and recovery before replacing a running kernel.
+```bash
+sha256sum -c SHA256SUMS
+python3 install.py selftest
+python3 install.py detect
+```
 
-`python3 apply.py boot-args` prints the tested BRIO parameter values. Per-kernel UVC command-line option loading still needs validation. The udev rule/helper are integration templates, not automatically installed. Avoid global module options that an unpatched fallback kernel cannot recognize.
+## 2. Applying the patch
 
-## Evidence
+Check whether the patch is compatible with your kernel sources:
 
-Tested environment: Artix Linux x86_64, Linux 7.2.10-artix1-1-brio, BRIO USB 046d:085e and ASMedia PCI 1b21:1142. FIX79: 3569/3571 nonempty error-free buffers (99.944%), zero sequence gaps in a 120-second 4K30 test. GH08: Portable UVC on the existing patched kernel, 300 frames at 1080p60 (58.43 FPS V4L2 median), 150 at 4K30 (29.54 FPS), no detected controller failure patterns, original UVC restored. No claim of JPEG decoding verification, universal compatibility or full independent Portable kernel runtime validation.
+```bash
+python3 install.py check --source /path/to/linux
+```
 
-The Portable patch is unchanged from GH06/GH09. GH10 full build has no result at bundle creation. External archive authenticity, complete provenance and other USB regressions remain open. Not yet a stable system installer. Kernel source licensing follows original per-file SPDX notices; standalone script GPL-3.0-only. See docs/PROVENANCE.md.
+Apply the patch:
 
-Licensing / Licencje: [LICENSES/README.md](../LICENSES/README.md).
+```bash
+python3 install.py prepare --source /path/to/linux
+```
 
-A separate UVC options template is provided in `config/uvcvideo-brio.conf.example`; it must only be used with the patched kernel.
+Replace `/path/to/linux` with the location of your kernel source tree.
 
-## Optional installer RC1
+The script creates a backup of the eight affected source files before applying the patch. Root privileges are not required.
 
-Experimental candidate for local validation, not a fully verified end-to-end installer. `python3 install.py selftest` and `python3 install.py detect` run non-root. `check`, `prepare`, and `revert` operate on a user-owned existing source tree (`--source`). `build --source ... --release ... --jobs 2` explicitly requests incremental Kbuild in that same prepared tree; it does not install binaries or force a clean build. Header dependencies may still trigger a large rebuild. Native distribution packaging is still required.
+Use complete kernel sources rather than installed kernel headers. Do not modify or compile the source tree while applying the patch.
 
-On an already patched, running kernel, `sudo python3 install.py activate --pkgbase linux --image /vmlinuz-linux` checks the existing GRUB entry, installed image and runtime parameters without changing them. Use the actual package base and GRUB image path. `--apply` backs up and syntax-checks GRUB, editing only matching linux commands; it never creates another entry. Regenerating grub.cfg may remove those options. `rollback-grub --backup PATH` restores the verified backup if GRUB has not since changed. UVC boot arguments still require local validation; the udev exposure configuration is an optional template.
+## 3. Building the kernel
 
-`deploy-artix.py` is an opt-in experimental wrapper for existing trusted Artix package archives, not a package builder. It requires the new and rollback kernel/header packages, the same existing package names, a distinct module release, standard boot layout and no external modules or DKMS. Run it without `--apply` first; use `--help` for arguments. The real package replacement path requires root and explicit `--apply --trusted-packages`, saves private boot backups and uses native pacman hooks. It does not reboot or activate GRUB until the patched kernel has been booted and verified. Keep the old packages and a rescue medium. If installation fails, restore the original packages using pacman from the installed or rescue system, inspect initramfs/GRUB and the saved recovery manifest before rebooting. Package rollback and deployment have not been tested LIVE. No universal distro support is claimed. See the Polish instructions for the full cautions.
+The patch modifies the UVC driver, xHCI driver, USB core and a shared USB header. Replacing the UVC module alone is therefore insufficient when using an unpatched kernel.
 
-## RC2 — package recovery
+Use your existing kernel configuration and compatible build artifacts whenever possible.
 
-RC2 adds `rollback-artix.py` and offline tests (`python3 test-rollback.py`). The camera patch and source application remain identical to RC1. On the actual Artix host RC1 passed source round-trip (8/8 files) and GRUB preview; live package deployment remains untested.
+```bash
+python3 install.py build --source /path/to/linux --release RELEASE --jobs 2
+```
 
-RC2 requires different package versions and module releases while preserving installed package names. It saves verified, synchronized boot-file backups and a private root-owned recovery manifest. Original package archives are referenced, not duplicated: retain them. Package replacement may make modules for the running kernel unavailable before reboot. Do not attempt experimental installation on an important system without rescue media. The external-module/DKMS guard remains active.
+Replace `RELEASE` with the intended kernel release. Adjust the number of parallel build jobs to suit your hardware.
 
-Preview recovery with `sudo python3 rollback-artix.py --recovery /var/lib/BRIO-ARTIX-RECOVERY.<id>` using the actual RC2 path. Only after independent review and rescue preparation consider `--apply`. The script validates archive and backup hashes, package metadata and installed versions, and restores the old packages through pacman. It does not overwrite unrelated GRUB configuration, reboot, or guarantee a bootable result. Review initramfs and GRUB before reboot. Missing or unexpected installed package versions require manual recovery. RC1 records are not supported. Mocked package-manager tests do not establish live deployment safety. Do not test deploy or rollback on the Broadcom wl development host.
+Incremental compilation can reuse existing compatible objects. Changes to shared headers may require additional components to be rebuilt.
+
+The build command does not install the kernel. Use the standard kernel installation or packaging procedure for your Linux distribution.
+
+Before installing, verify that the kernel image, modules and initramfs are consistent, and retain a working recovery option.
+
+## 4. Camera and kernel configuration
+
+Display the BRIO parameters used during testing:
+
+```bash
+python3 apply.py boot-args
+```
+
+Additional configuration templates are available in the `config/` directory:
+
+| File | Purpose |
+| --- | --- |
+| `boot-args.txt` | Kernel boot parameters |
+| `uvcvideo-brio.conf.example` | UVC driver options |
+| `99-logitech-brio-4k.rules` | Optional udev rule |
+| `logitech-brio-4k-exposure` | Camera exposure configuration |
+
+These parameters are intended for kernels containing the patch. UVC options must be configured according to how the driver is loaded on your system.
+
+The udev rule and exposure script are optional and are not installed automatically.
+
+### GRUB configuration
+
+On a running, patched kernel, preview the proposed GRUB changes:
+
+```bash
+sudo python3 install.py activate --pkgbase linux --image /vmlinuz-linux
+```
+
+Replace the example package name and kernel image path with the values used by your distribution.
+
+After reviewing the proposed changes, apply them:
+
+```bash
+sudo python3 install.py activate --pkgbase linux --image /vmlinuz-linux --apply
+```
+
+The script backs up the GRUB configuration and updates only matching kernel entries.
+
+If the GRUB configuration is regenerated, the parameters may need to be reapplied.
+
+To restore the previous configuration:
+
+```bash
+sudo python3 install.py rollback-grub --backup /path/to/backup
+```
+
+Restoration requires that the configuration has not been modified since the original activation.
+
+## 5. Removing the source patch
+
+To revert the changes in the kernel source tree:
+
+```bash
+python3 install.py revert --source /path/to/linux
+```
+
+This reverses the source patch. It does not replace the currently installed kernel.
+
+## 6. Optional Artix Linux package management tools
+
+The repository includes experimental utilities for replacing existing kernel packages and restoring previous versions.
+
+These tools are optional and are not required to apply the camera patch.
+
+| Script | Purpose |
+| --- | --- |
+| `deploy-artix.py` | Installation of prepared kernel packages |
+| `rollback-artix.py` | Restoration of previous kernel packages |
+| `test-rollback.py` | Offline recovery tests |
+
+### Package installation
+
+Check the replacement and recovery packages:
+
+```bash
+sudo python3 deploy-artix.py \
+    --pkgbase linux \
+    --kernel /path/to/new-kernel.pkg.tar.zst \
+    --headers /path/to/new-headers.pkg.tar.zst \
+    --old-kernel /path/to/old-kernel.pkg.tar.zst \
+    --old-headers /path/to/old-headers.pkg.tar.zst
+```
+
+By default, the script checks the packages without installing them.
+
+The replacement packages must retain the existing package names while using different package versions and distinct kernel module releases.
+
+Package archives and their parent directories must be controlled by root. The automated replacement tool does not support configurations using DKMS or external kernel modules.
+
+After verifying package compatibility and preparing a recovery environment, append `--apply --trusted-packages` to the command to enable installation.
+
+The script uses the native package manager and creates backups of the boot files together with a recovery manifest.
+
+Keep the original kernel and header package archives.
+
+### Package recovery
+
+Preview the recovery operation:
+
+```bash
+sudo python3 rollback-artix.py \
+    --recovery /path/to/recovery-directory
+```
+
+Use the recovery directory created during package installation.
+
+To restore the previous packages:
+
+```bash
+sudo python3 rollback-artix.py \
+    --recovery /path/to/recovery-directory \
+    --apply
+```
+
+Verify the initramfs and bootloader configuration before rebooting.
+
+Automated package replacement and recovery remain experimental. A complete live installation and recovery cycle has not yet been validated. Keep a working recovery medium available.
+
+## 7. Tested configuration
+
+The camera fix was tested on the following system:
+
+| Component | Configuration |
+| --- | --- |
+| Camera | Logitech BRIO 4K |
+| USB device ID | 046d:085e |
+| USB controller | ASMedia ASM1042A |
+| PCI device ID | 1b21:1142 |
+| Motherboard | ASUS Crosshair V Formula-Z |
+| Processor | AMD FX-8350 |
+| Architecture | x86_64 |
+| Operating system | Artix Linux / OpenRC |
+| Kernel | Linux 7.2.10 |
+
+This is the tested configuration, not a list of mandatory hardware or distribution requirements.
+
+## 8. Performance
+
+The patch enabled video streaming in both 4K30 and Full HD60 modes on the tested hardware.
+
+| Test | Result |
+| --- | --- |
+| 4K resolution | 3840 × 2160 |
+| Full HD resolution | 1920 × 1080 |
+| Full HD60 median frame rate | 58.43 FPS |
+| 4K30 median frame rate | 29.54 FPS |
+| Extended 4K streaming test | 120 seconds |
+| Received video buffers | 3571 |
+| Non-empty buffers without V4L2 error flags | 3569 |
+| Non-empty buffers without V4L2 error flags (%) | 99.944% |
+| Empty buffers | 0 |
+| Buffer sequence gaps | 0 |
+
+The frame-rate measurements were obtained in a separate test using the portable UVC driver on an existing patched kernel.
+
+Compatibility with other hardware configurations, kernel versions and Linux distributions may vary.
+
+For detailed results, see [VALIDATION.md](VALIDATION.md).
+
+## Licensing
+
+Modified Linux kernel source files retain their original licenses.
+
+Independent installation scripts, configuration templates and documentation are distributed under the GNU General Public License v3.0 only.
+
+See [LICENSES](../LICENSES/README.md) and [Code provenance](PROVENANCE.md) for further information.
